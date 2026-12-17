@@ -1,0 +1,146 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Warehouse Twin: a live simulation</title>
+<style>
+:root{--bg:#070b14;--panel:#0d1424;--line:#1c2742;--fg:#e8eefc;--muted:#8a97b8;--cy:#35e0ff;--pk:#ff4fa3;--gn:#5dffb0;--am:#ffc857}
+*{box-sizing:border-box}
+body{margin:0;background:radial-gradient(1200px 600px at 70% -10%,#12204a 0,transparent 60%),var(--bg);color:var(--fg);font:15px/1.5 system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
+main{max-width:1180px;margin:0 auto;padding:28px 16px 56px}
+h1{font-size:clamp(1.8rem,4vw,3rem);line-height:1.1;margin:0 0 8px;letter-spacing:-.02em}
+h1 span{background:linear-gradient(90deg,var(--cy),var(--pk));-webkit-background-clip:text;background-clip:text;color:transparent}
+.lead{color:var(--muted);max-width:760px;margin:0 0 18px}
+.stage{position:relative;background:var(--panel);border:1px solid var(--line);border-radius:14px;overflow:hidden;box-shadow:0 0 60px #35e0ff14}
+canvas#c{display:block;width:100%;height:auto}
+.kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;margin:12px 0}
+.k{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:10px 12px}
+.k b{display:block;font-size:1.6rem;font-variant-numeric:tabular-nums}.k span{color:var(--muted);font-size:.78rem}
+.k.cy b{color:var(--cy)}.k.pk b{color:var(--pk)}.k.gn b{color:var(--gn)}.k.am b{color:var(--am)}
+.ctl{display:flex;flex-wrap:wrap;gap:16px;align-items:end;background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:12px}
+label{display:flex;flex-direction:column;font-size:.78rem;color:var(--muted);gap:4px;min-width:170px}
+input[type=range]{accent-color:var(--cy)}
+button{font:inherit;color:var(--fg);background:#16213b;border:1px solid var(--line);border-radius:8px;padding:8px 14px;cursor:pointer}
+button:hover{border-color:var(--cy)}
+.cols{display:grid;grid-template-columns:2fr 1fr;gap:12px;margin-top:12px}@media(max-width:800px){.cols{grid-template-columns:1fr}}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:12px 14px}
+.card h3{margin:.1rem 0 .4rem;font-size:.95rem}
+canvas#ch{width:100%;height:110px;display:block}
+.note{color:var(--muted);font-size:.8rem}
+#log{font:12px/1.5 ui-monospace,Menlo,Consolas,monospace;color:var(--muted);height:128px;overflow:hidden}
+#log div b{color:var(--cy);font-weight:600}
+</style>
+</head>
+<body>
+<main>
+<h1>The warehouse that <span>runs itself</span></h1>
+<p class="lead">A live simulation of a robot-served warehouse. Orders arrive, each one becomes a transfer task, and a robot finds the shortest path to the shelf, picks the pallet and delivers it to a dock. Change the number of robots or the order rate and watch the queue, the cycle time and the utilisation respond. Everything here is simulated; no real warehouse or company data is used.</p>
+
+<div class="stage"><canvas id="c" width="1170" height="690" aria-label="Animated top-down view of a simulated warehouse with robots"></canvas></div>
+
+<div class="kpis">
+  <div class="k cy"><b id="kDone">0</b><span>orders completed</span></div>
+  <div class="k pk"><b id="kQ">0</b><span>waiting in queue</span></div>
+  <div class="k gn"><b id="kCyc">-</b><span>average cycle time (s)</span></div>
+  <div class="k am"><b id="kUtil">0%</b><span>robot utilisation</span></div>
+  <div class="k"><b id="kTp">0.0</b><span>orders per minute (last 30 s)</span></div>
+</div>
+
+<div class="ctl">
+  <label>Robots: <b id="vR">6</b><input id="rob" type="range" min="1" max="14" value="6"></label>
+  <label>Order rate: <b id="vO">0.8</b> per second<input id="rate" type="range" min="0.1" max="2.5" step="0.1" value="0.8"></label>
+  <label>Speed: <b id="vS">1</b>x<input id="spd" type="range" min="0.5" max="4" step="0.5" value="1"></label>
+  <button id="pause">Pause</button><button id="rst">Reset</button>
+</div>
+
+<div class="cols">
+  <div class="card"><h3>Throughput</h3><canvas id="ch" width="900" height="110"></canvas><div class="note">Orders completed per 10 seconds. Add robots until the queue stops growing, then see how utilisation falls.</div></div>
+  <div class="card"><h3>Task log</h3><div id="log"></div></div>
+</div>
+<p class="note" style="margin-top:14px">How it works: the floor is a grid; shelves block movement; each task runs a breadth-first search for the shortest route, first from the robot to the shelf and then to a dock. Robots wait for each other and, if jammed for a while, squeeze past so the simulation never freezes, which a real system would solve with traffic rules. It is a teaching model, not a model of any real facility.</p>
+</main>
+<script>
+const W=39,H=23,CS=30; // grid and cell px (canvas 1170x690)
+const cv=document.getElementById('c'),g=cv.getContext('2d'),ch=document.getElementById('ch'),cg=ch.getContext('2d');
+const $=id=>document.getElementById(id);
+const shelf=Array.from({length:H},()=>Array(W).fill(false));
+const blocksX=[4,11,18,25,32],blocksY=[3,7,11,15,19];
+for(const bx of blocksX)for(const by of blocksY)for(let x=bx;x<bx+6;x++)for(let y=by;y<by+2;y++)shelf[y][x]=true;
+const shelfCells=[];for(let y=0;y<H;y++)for(let x=0;x<W;x++)if(shelf[y][x])shelfCells.push([x,y]);
+const stock=new Map(shelfCells.map(([x,y])=>[x+','+y,.3+.7*Math.random()]));
+const docks=[[1,5],[1,9],[1,13],[1,17],[1,21]];
+const D4=[[1,0],[-1,0],[0,1],[0,-1]];
+const walk=(x,y)=>x>=0&&y>=0&&x<W&&y<H&&!shelf[y][x];
+function bfs(a,b){ // returns list of cells from a to b
+  const key=(x,y)=>y*W+x,prev=new Int32Array(W*H).fill(-2),q=[key(a[0],a[1])];prev[q[0]]=-1;
+  for(let i=0;i<q.length;i++){const c=q[i],cx=c%W,cy=(c/W)|0;if(cx===b[0]&&cy===b[1])break;
+    for(const[d0,d1]of D4){const nx=cx+d0,ny=cy+d1;if(!walk(nx,ny))continue;const k=key(nx,ny);if(prev[k]!==-2)continue;prev[k]=c;q.push(k)}}
+  const kb=key(b[0],b[1]);if(prev[kb]===-2)return null;const out=[];for(let c=kb;c!==-1;c=prev[c])out.push([c%W,(c/W)|0]);return out.reverse()}
+function approach(sx,sy){const n=[];for(const[d0,d1]of D4)if(walk(sx+d0,sy+d1))n.push([sx+d0,sy+d1]);return n[(Math.random()*n.length)|0]}
+let robots,queue,done,cycles,doneTimes,t,spawnAcc,seq,logLines,bins,paused=false,busyTime,totalTime,hist,histAcc,histCount;
+function reset(){const n=+$('rob').value;robots=[];for(let i=0;i<n;i++){const d=docks[i%docks.length];robots.push({x:d[0]+ (i>4?1:0),y:d[1],px:d[0],py:d[1],path:[],i:0,f:0,state:'idle',task:null,trail:[],wait:0,hue:190+i*13})}
+  queue=[];done=0;cycles=[];doneTimes=[];t=0;spawnAcc=0;seq=1000;logLines=[];bins=[];busyTime=0;totalTime=0;hist=[];histAcc=0;histCount=0;$('log').innerHTML=''}
+function addRobots(){const n=+$('rob').value;while(robots.length<n){const d=docks[robots.length%docks.length];robots.push({x:d[0],y:d[1],px:d[0],py:d[1],path:[],i:0,f:0,state:'idle',task:null,trail:[],wait:0,hue:190+robots.length*13})}
+  while(robots.length>n){const k=robots.findIndex(r=>r.state==='idle');if(k<0)break;robots.splice(k,1)}}
+function log(msg){logLines.unshift(msg);logLines=logLines.slice(0,8);$('log').innerHTML=logLines.map(l=>'<div>'+l+'</div>').join('')}
+function newOrder(){const s=shelfCells[(Math.random()*shelfCells.length)|0],d=docks[(Math.random()*docks.length)|0];
+  queue.push({id:'TO-'+(seq++),shelf:s,dock:d,born:t});}
+function assign(r){const o=queue.shift();if(!o)return;const a=approach(o.shelf[0],o.shelf[1]);const p=bfs([r.x,r.y],a);
+  if(!p){return}r.task=o;r.stage='toShelf';r.path=p;r.i=0;r.f=0;r.state='busy';r.stop=a;log('<b>'+o.id+'</b> assigned to R'+(robots.indexOf(r)+1))}
+const occupied=(r,c)=>robots.some(o=>o!==r&&o.path.length&&o.path[Math.min(o.i,o.path.length-1)][0]===c[0]&&o.path[Math.min(o.i,o.path.length-1)][1]===c[1]&&o.f<.01);
+function step(dt){
+  t+=dt;totalTime+=dt*robots.length;
+  spawnAcc+=dt*(+$('rate').value);while(spawnAcc>=1){spawnAcc--;if(queue.length<60)newOrder()}
+  for(const r of robots){
+    if(r.state==='idle'){r.wait=0;assign(r);continue}
+    busyTime+=dt;
+    if(r.i>=r.path.length-1){ // arrived at end of path
+      if(r.stage==='toShelf'){const k=r.task.shelf[0]+','+r.task.shelf[1];stock.set(k,Math.max(.12,stock.get(k)-.18));bins.push({x:r.task.shelf[0],y:r.task.shelf[1],a:1});
+        const dk=r.task.dock,p=bfs([r.x,r.y],[dk[0]+1,dk[1]])||bfs([r.x,r.y],[dk[0],dk[1]]);r.path=p||[[r.x,r.y]];r.i=0;r.f=0;r.stage='toDock';r.carry=true}
+      else{ // delivered
+        done++;cycles.push(t-r.task.born);if(cycles.length>40)cycles.shift();doneTimes.push(t);histCount++;log('<b>'+r.task.id+'</b> delivered, '+(t-r.task.born).toFixed(1)+' s');r.task=null;r.carry=false;r.state='idle';r.path=[];r.i=0;r.f=0}
+      continue}
+    const nxt=r.path[r.i+1];
+    if(r.f<.01&&occupied(r,nxt)&&r.wait<10*dt*60){r.wait++;continue}
+    r.wait=0;r.f+=dt*7;
+    while(r.f>=1&&r.i<r.path.length-1){r.f-=1;r.i++;r.x=r.path[r.i][0];r.y=r.path[r.i][1];if(r.i>=r.path.length-1){r.f=0;break}}
+  }
+  histAcc+=dt;if(histAcc>=10){histAcc-=10;hist.push(histCount);histCount=0;if(hist.length>40)hist.shift()}
+  for(const b of bins)b.a-=dt*1.6;bins=bins.filter(b=>b.a>0);
+}
+function pos(r){if(!r.path.length)return[r.x,r.y];const a=r.path[Math.min(r.i,r.path.length-1)],b=r.path[Math.min(r.i+1,r.path.length-1)];return[a[0]+(b[0]-a[0])*r.f,a[1]+(b[1]-a[1])*r.f]}
+function draw(){
+  g.fillStyle='#0d1424';g.fillRect(0,0,cv.width,cv.height);
+  g.strokeStyle='#131d36';g.lineWidth=1;g.beginPath();for(let x=0;x<=W;x++){g.moveTo(x*CS+.5,0);g.lineTo(x*CS+.5,H*CS)}for(let y=0;y<=H;y++){g.moveTo(0,y*CS+.5);g.lineTo(W*CS,y*CS+.5)}g.stroke();
+  for(const[x,y]of shelfCells){const s=stock.get(x+','+y);g.fillStyle=`rgba(${40+60*s|0},${70+90*s|0},${150+90*s|0},${.35+.5*s})`;g.fillRect(x*CS+2,y*CS+2,CS-4,CS-4)}
+  for(const b of bins){g.fillStyle=`rgba(255,200,87,${Math.max(0,b.a)})`;g.fillRect(b.x*CS+2,b.y*CS+2,CS-4,CS-4)}
+  for(const d of docks){g.fillStyle='rgba(93,255,176,.16)';g.fillRect(0,d[1]*CS-6,3*CS,CS+12);g.strokeStyle='#5dffb0';g.lineWidth=2;g.strokeRect(2,d[1]*CS-5,3*CS-4,CS+10)}
+  g.fillStyle='#5dffb0';g.font='11px system-ui';g.fillText('DOCK',8,12);
+  // queued orders: ghost markers on shelves
+  g.fillStyle='rgba(255,79,163,.9)';for(const o of queue.slice(0,40)){g.beginPath();g.arc(o.shelf[0]*CS+CS/2,o.shelf[1]*CS+CS/2,3.2,0,6.283);g.fill()}
+  // active destinations and paths
+  for(const r of robots){if(r.path.length>1){g.strokeStyle=`hsla(${r.hue},100%,65%,.18)`;g.lineWidth=2;g.beginPath();r.path.forEach((p,i)=>{const X=p[0]*CS+CS/2,Y=p[1]*CS+CS/2;i?g.lineTo(X,Y):g.moveTo(X,Y)});g.stroke()}}
+  for(const r of robots){const p=pos(r),X=p[0]*CS+CS/2,Y=p[1]*CS+CS/2;r.trail.push([X,Y]);if(r.trail.length>16)r.trail.shift();
+    for(let k=1;k<r.trail.length;k++){g.strokeStyle=`hsla(${r.hue},100%,65%,${k/r.trail.length*.5})`;g.lineWidth=4*k/r.trail.length;g.beginPath();g.moveTo(...r.trail[k-1]);g.lineTo(...r.trail[k]);g.stroke()}
+    g.shadowColor=`hsl(${r.hue},100%,60%)`;g.shadowBlur=14;g.fillStyle=`hsl(${r.hue},100%,62%)`;g.beginPath();g.arc(X,Y,7,0,6.283);g.fill();g.shadowBlur=0;
+    if(r.carry){g.fillStyle='#ffc857';g.fillRect(X-5,Y-5,10,10)}}
+}
+function drawChart(){const w=ch.width,h=ch.height;cg.clearRect(0,0,w,h);const m=Math.max(5,...hist);cg.strokeStyle='#1c2742';cg.beginPath();for(let i=0;i<=3;i++){const y=8+(h-24)*i/3;cg.moveTo(0,y);cg.lineTo(w,y)}cg.stroke();
+  if(hist.length<2)return;const bw=w/40;hist.forEach((v,i)=>{const bh=(h-24)*v/m;cg.fillStyle='rgba(53,224,255,.75)';cg.fillRect(i*bw+2,h-16-bh,bw-4,bh)});cg.fillStyle='#8a97b8';cg.font='11px system-ui';cg.fillText('max '+m+' per 10 s',6,12)}
+function kpis(){$('kDone').textContent=done;$('kQ').textContent=queue.length;$('kCyc').textContent=cycles.length?(cycles.reduce((a,b)=>a+b,0)/cycles.length).toFixed(1):'-';
+  $('kUtil').textContent=totalTime?Math.round(100*busyTime/totalTime)+'%':'0%';const rec=doneTimes.filter(x=>t-x<30).length;$('kTp').textContent=(rec*2).toFixed(1)}
+let last=performance.now(),acc=0,kf=0;
+function frame(now){const dt=Math.min(.05,(now-last)/1000);last=now;
+  if(!paused){const s=+$('spd').value;for(let i=0;i<s*2;i++)step(dt*s/ (s*2)*1);}
+  draw();if(++kf%6===0){kpis();drawChart()}requestAnimationFrame(frame)}
+for(const[id,v]of[['rob','vR'],['rate','vO'],['spd','vS']])$(id).oninput=()=>{$(v).textContent=$(id).value;if(id==='rob')addRobots()};
+$('pause').onclick=()=>{paused=!paused;$('pause').textContent=paused?'Resume':'Pause'};
+$('rst').onclick=reset;
+if(matchMedia('(prefers-reduced-motion: reduce)').matches){paused=true;$('pause').textContent='Resume'}
+reset();for(let i=0;i<200;i++)step(.05); // warm start
+requestAnimationFrame(frame);
+window.__state=()=>({done,q:queue.length,robots:robots.length});
+</script>
+</body>
+</html>
